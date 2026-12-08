@@ -23,6 +23,9 @@ ROLE_ALIASES = {
     "registration_no": "registration",
     "registration_number": "registration",
     "reg": "registration",
+    "subject_code": "ignore",
+    "set_code": "ignore",
+    "board": "ignore",
 }
 
 
@@ -34,17 +37,17 @@ class TemplateExtractionError(Exception):
     """A sheet image cannot produce a verifiable OMR template."""
 
 
-def load_gray(image) -> np.ndarray:
+def load_image(image) -> np.ndarray:
     try:
         with image.image.open("rb") as source:
             with Image.open(source) as opened:
-                opened = ImageOps.exif_transpose(opened).convert("L")
-                gray = np.asarray(opened, dtype=np.uint8)
+                opened = ImageOps.exif_transpose(opened).convert("RGB")
+                pixels = np.asarray(opened, dtype=np.uint8)
     except (OSError, ValueError, UnidentifiedImageError) as exc:
         raise TemplateMismatch("The image could not be decoded.") from exc
-    if not gray.size:
+    if not pixels.size:
         raise TemplateMismatch("The image could not be decoded.")
-    return gray
+    return pixels
 
 
 def _label_components(aligned: np.ndarray, components: list[np.ndarray]) -> dict:
@@ -65,17 +68,20 @@ def _label_components(aligned: np.ndarray, components: list[np.ndarray]) -> dict
         "are outlined in red and labelled GRID 1, GRID 2, and so on. Classify each "
         "group. Do not count anything and do not estimate coordinates. Roles: "
         '"answers" (rows of choice bubbles such as ক খ গ ঘ or A B C D beside question '
-        'numbers), "roll" or "registration" (a grid of digit columns, ten bubbles '
-        'per column), or "ignore". One logical grid can be split into several '
-        "groups; give every fragment the same role. For answers groups add "
+        'numbers), "roll" (digit grid under the heading রোল নম্বর), '
+        '"registration" (digit grid under রেজিস্ট্রেশন নম্বর), '
+        '"subject_code" (digit grid under বিষয় কোড), '
+        '"set_code" (grid under সেট কোড), "board" (grid beside বোর্ড), or "ignore". '
+        "Only a grid directly under the exact printed heading রোল নম্বর may be "
+        '"roll". One logical grid can be split into several groups; give every '
+        "fragment the same role. For answers groups add "
         '"numbering": "column" if question numbers continue down one column before '
         'moving to the next column, or "row" if they continue across the row first. '
         'For roll and registration groups add "digit_order": the ten digits printed '
         "in the bubbles of one digit column, from top to bottom. Use the printed "
-        'heading above each digit grid: the grid under "রোল নম্বর" (Roll) has role '
-        '"roll" and the grid under "রেজিস্ট্রেশন নম্বর" (Registration) has role '
-        '"registration". Each of these roles belongs to at most one group. If a '
-        "heading is absent, no group gets that role. Return exactly one "
+        "heading above each digit grid to distinguish roll, registration, and "
+        "subject code. If a heading is absent, do not assign a roll or registration "
+        "role based only on grid shape. Return exactly one "
         "JSON object and nothing else, in this shape: "
         '{"grids":[{"grid_id":1,"role":"roll","digit_order":'
         '["0","1","2","3","4","5","6","7","8","9"]},'
@@ -101,8 +107,16 @@ def _label_components(aligned: np.ndarray, components: list[np.ndarray]) -> dict
     return payload
 
 
-def _digit_field(circles: np.ndarray, digit_order: list[str]) -> dict | None:
-    digits = omr.digit_columns(circles)
+def _digit_field(
+    circles: np.ndarray,
+    digit_order: list[str],
+    diagnostics: list[str] | None = None,
+) -> dict | None:
+    digits = omr.digit_columns(
+        circles,
+        rows=len(digit_order),
+        diagnostics=diagnostics,
+    )
     if digits is None:
         return None
     return {
@@ -114,9 +128,9 @@ def _digit_field(circles: np.ndarray, digit_order: list[str]) -> dict | None:
 
 
 def extract_template(image) -> dict[str, Any]:
-    aligned = omr.align_page(load_gray(image))
+    aligned = omr.align_page(load_image(image))
     if aligned is None:
-        raise TemplateExtractionError("Four corner markers were not found.")
+        raise TemplateExtractionError("A clear page boundary was not found.")
     aligned = omr.prepare_template_sheet(aligned)
     components = omr.bubble_components(aligned)
     if not components:
@@ -140,6 +154,10 @@ def extract_template(image) -> dict[str, Any]:
         by_id[grid_id] = label
     if set(by_id) != set(range(1, len(components) + 1)):
         raise TemplateExtractionError("The AI did not classify every detected grid.")
+    label_summary = ", ".join(
+        f"GRID {grid_id}={label.get('role')!r}"
+        for grid_id, label in sorted(by_id.items())
+    )
 
     roles: dict[str, list[tuple[int, dict]]] = {
         "answers": [],
@@ -154,19 +172,14 @@ def extract_template(image) -> dict[str, Any]:
             roles[role].append((grid_id, label))
     for field_name in ("roll", "registration"):
         if len(roles[field_name]) > 1:
-            ids = ", ".join(str(grid_id) for grid_id, _ in roles[field_name])
             raise TemplateExtractionError(
-                f"The AI labeled grids {ids} as {field_name}, but a sheet has "
-                "only one. Try again or use a clearer reference sheet."
+                f"The AI labeled {len(roles[field_name])} grids as "
+                f"{field_name}; expected one."
             )
     if not roles["answers"] or not roles["roll"]:
-        summary = ", ".join(
-            f"GRID {grid_id}={label.get('role')!r}"
-            for grid_id, label in sorted(by_id.items())
-        )
         raise TemplateExtractionError(
             "An answer grid and a roll digit grid are required. "
-            f"The AI labeled: {summary}."
+            f"The AI labeled: {label_summary}."
         )
 
     numbering_values = [label.get("numbering") for _, label in roles["answers"]]
@@ -221,28 +234,44 @@ def extract_template(image) -> dict[str, Any]:
             if field_name == "roll":
                 raise TemplateExtractionError("A roll-number digit grid is required.")
             continue
+        default_order = tuple("0123456789")
         digit_orders = set()
         circles = []
         for field_id, field_label in roles[field_name]:
             raw_digit_order = field_label.get("digit_order")
-            digit_order = (
-                tuple(str(value).translate(BENGALI_DIGITS) for value in raw_digit_order)
+            parsed_order = (
+                tuple(
+                    str(value).strip().translate(BENGALI_DIGITS)
+                    for value in raw_digit_order
+                )
                 if isinstance(raw_digit_order, list)
                 else ()
             )
-            if len(digit_order) != 10 or set(digit_order) != set("0123456789"):
-                raise TemplateExtractionError(
-                    f"The {field_name} digit order is unclear."
-                )
-            digit_orders.add(digit_order)
+            valid_order = len(parsed_order) == 10 and set(parsed_order) == set(
+                default_order
+            )
+            digit_orders.add(parsed_order if valid_order else default_order)
             circles.append(components[field_id - 1])
-        digit_order = list(next(iter(digit_orders))) if len(digit_orders) == 1 else []
-        if len(digit_order) != 10 or set(digit_order) != set("0123456789"):
-            raise TemplateExtractionError(f"The {field_name} digit order is unclear.")
-        field = _digit_field(np.concatenate(circles, axis=0), digit_order)
+        digit_order = (
+            list(next(iter(digit_orders)))
+            if len(digit_orders) == 1
+            else list(default_order)
+        )
+        digit_diagnostics: list[str] = []
+        field = _digit_field(
+            np.concatenate(circles, axis=0),
+            digit_order,
+            diagnostics=digit_diagnostics,
+        )
         if field is None:
+            detail = (
+                digit_diagnostics[0]
+                if digit_diagnostics
+                else "the detected bubbles do not form a supported grid"
+            )
             raise TemplateExtractionError(
-                f"The {field_name} grid does not contain ten bubbles per digit."
+                f"The {field_name} grid could not be verified: {detail} "
+                f"AI labels: {label_summary}."
             )
         field["required"] = field_name == "roll"
         fields[field_name] = field
@@ -295,11 +324,37 @@ def read_with_template(
     question_numbers: list[int],
     multi_allowed: dict[int, bool],
 ):
-    aligned = omr.align_page(load_gray(sheet.image))
+    aligned = omr.align_page(load_image(sheet.image))
     if aligned is None:
-        raise TemplateMismatch("Four corner markers were not found.")
+        raise TemplateMismatch("A clear page boundary was not found.")
     answers_template = structure["answers"]
     aligned = omr.orient(aligned, answers_template)
+    template_xy = [
+        bubble[:2]
+        for question in answers_template["questions"]
+        for bubble in question["bubbles"]
+    ]
+    template_xy.extend(
+        bubble[:2]
+        for field in structure["fields"].values()
+        for column in field["digits"]
+        for bubble in column
+    )
+    aligned = omr.coarse_align(aligned, template_xy)
+    aligned = omr.refine_alignment(
+        aligned,
+        template_xy,
+        float(answers_template["diameter"]),
+    )
+    alignment_fit = omr.alignment_fit(
+        aligned,
+        template_xy,
+        float(answers_template["diameter"]),
+    )
+    if alignment_fit < 0.85:
+        raise TemplateMismatch(
+            f"Bubble-grid alignment was below threshold ({alignment_fit:.0%})."
+        )
     values, fit = omr.read_marks(aligned, answers_template)
     if fit < omr.MIN_FIT:
         raise TemplateMismatch(f"Answer-grid fit was below threshold ({fit:.0%}).")

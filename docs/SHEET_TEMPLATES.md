@@ -18,13 +18,13 @@ paper during migration. When older per-question settings differ, the migration
 uses the largest `options_count` and enables multiple answers if any old
 question allowed them.
 
-The sheet needs four corner markers, an answer grid, and a roll-number digit
-grid with ten bubbles per digit. A registration grid is optional. Templates
-show their detected question count, option counts, numbering, and digit counts
-in `structure_summary`. The summary also includes the aligned canvas dimensions
-and grid bounding boxes in `[x0, y0, x1, y1]` coordinates. Older templates
-without grid metadata return an empty `grids` object. If numbering was detected
-incorrectly, update it with
+The sheet needs a clearly visible page boundary, an answer grid, and a
+roll-number digit grid with ten bubbles per digit. A registration grid is
+optional. Templates show their detected question count,
+option counts, numbering, and digit counts in `structure_summary`. The summary
+also includes the aligned canvas dimensions and grid bounding boxes in
+`[x0, y0, x1, y1]` coordinates. Older templates without grid metadata return
+an empty `grids` object. If numbering was detected incorrectly, update it with
 `PATCH /api/app/sheet-templates/{id}/` and `numbering: "column"` or `"row"`.
 A template used by a batch cannot be changed or deleted. Sheets that do not fit
 the template go to review as `layout_mismatch`.

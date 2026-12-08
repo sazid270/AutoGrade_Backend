@@ -64,6 +64,16 @@ class SheetTemplateCreateSerializer(serializers.Serializer):
             )
         return value
 
+    def validate_name(self, value):
+        if SheetTemplate.objects.filter(
+            created_by=self.context["request"].user,
+            name__iexact=value,
+        ).exists():
+            raise serializers.ValidationError(
+                "A template with this name already exists."
+            )
+        return value
+
 
 class SheetTemplatePatchSerializer(serializers.Serializer):
     name = serializers.CharField(max_length=255, required=False)
@@ -81,5 +91,18 @@ class SheetTemplatePatchSerializer(serializers.Serializer):
         if value.created_by_id != self.context["request"].user.id:
             raise serializers.ValidationError(
                 "The reference image does not belong to your account."
+            )
+        return value
+
+    def validate_name(self, value):
+        existing = SheetTemplate.objects.filter(
+            created_by=self.context["request"].user,
+            name__iexact=value,
+        )
+        if self.instance is not None:
+            existing = existing.exclude(pk=self.instance.pk)
+        if existing.exists():
+            raise serializers.ValidationError(
+                "A template with this name already exists."
             )
         return value

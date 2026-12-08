@@ -1,6 +1,6 @@
 from copy import deepcopy
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import ProtectedError
 from drf_yasg.utils import swagger_auto_schema
 from rest_framework import status, viewsets
@@ -90,12 +90,24 @@ class SheetTemplateViewSet(viewsets.ModelViewSet):
                 {"detail": exc.detail},
                 status=exc.status_code or status.HTTP_502_BAD_GATEWAY,
             )
-        template = SheetTemplate.objects.create(
-            name=serializer.validated_data["name"],
-            reference_image=image,
-            structure=structure,
-            created_by=request.user,
-        )
+        name = serializer.validated_data["name"]
+        try:
+            template = SheetTemplate.objects.create(
+                name=name,
+                reference_image=image,
+                structure=structure,
+                created_by=request.user,
+            )
+        except IntegrityError:
+            if SheetTemplate.objects.filter(
+                created_by=request.user,
+                name__iexact=name,
+            ).exists():
+                return Response(
+                    {"name": ["A template with this name already exists."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            raise
         return Response(
             SheetTemplateSerializer(
                 template,
@@ -148,28 +160,43 @@ class SheetTemplateViewSet(viewsets.ModelViewSet):
                     {"detail": exc.detail},
                     status=exc.status_code or status.HTTP_502_BAD_GATEWAY,
                 )
-        with transaction.atomic():
-            template = SheetTemplate.objects.select_for_update().get(pk=template.pk)
-            if template.batches.exists():
-                return Response(
-                    {"detail": "A template used by a batch cannot be changed."},
-                    status=status.HTTP_409_CONFLICT,
+        try:
+            with transaction.atomic():
+                template = SheetTemplate.objects.select_for_update().get(pk=template.pk)
+                if template.batches.exists():
+                    return Response(
+                        {"detail": "A template used by a batch cannot be changed."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if reference_image is not None:
+                    template.reference_image = reference_image
+                    template.structure = structure
+                if "name" in values:
+                    template.name = values["name"]
+                if "numbering" in values:
+                    template.structure = deepcopy(template.structure)
+                    template.structure["numbering"] = values["numbering"]
+                    answer_template = template.structure["answers"]
+                    order = omr.question_order(answer_template, values["numbering"])
+                    template.structure["options_per_question"] = [
+                        len(answer_template["questions"][index]["bubbles"])
+                        for index in order
+                    ]
+                template.save()
+        except IntegrityError:
+            if (
+                SheetTemplate.objects.filter(
+                    created_by=request.user,
+                    name__iexact=template.name,
                 )
-            if reference_image is not None:
-                template.reference_image = reference_image
-                template.structure = structure
-            if "name" in values:
-                template.name = values["name"]
-            if "numbering" in values:
-                template.structure = deepcopy(template.structure)
-                template.structure["numbering"] = values["numbering"]
-                answer_template = template.structure["answers"]
-                order = omr.question_order(answer_template, values["numbering"])
-                template.structure["options_per_question"] = [
-                    len(answer_template["questions"][index]["bubbles"])
-                    for index in order
-                ]
-            template.save()
+                .exclude(pk=template.pk)
+                .exists()
+            ):
+                return Response(
+                    {"name": ["A template with this name already exists."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            raise
         return Response(
             SheetTemplateSerializer(
                 template,
