@@ -521,112 +521,57 @@ def template_for_components(
     }
 
 
-def _lattice_angle(xy: np.ndarray) -> float:
-    distances = np.linalg.norm(xy[:, None] - xy[None, :], axis=2)
-    np.fill_diagonal(distances, np.inf)
-    nearest = np.min(distances, axis=1)
-    angles = []
-    for index in range(len(xy)):
-        for neighbor in np.flatnonzero(distances[index] <= 1.3 * nearest[index]):
-            dx, dy = xy[neighbor] - xy[index]
-            angle = math.degrees(math.atan2(float(dy), float(dx))) % 90
-            angles.append(angle - 90 if angle > 45 else angle)
-    return float(np.median(angles)) if angles else 0.0
-
-
-def _rotate_points(xy: np.ndarray, degrees: float, center: np.ndarray) -> np.ndarray:
-    angle = math.radians(degrees)
-    rotation = np.asarray(
-        [[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]],
-        dtype=np.float32,
-    )
-    return (xy - center) @ rotation.T + center
-
-
-def _density(
-    xy: list[list[float]] | np.ndarray,
-    scale: float = 0.25,
-    sigma: float = 8,
-) -> np.ndarray:
-    image = np.zeros(
-        (int(CANVAS_H * scale), int(CANVAS_W * scale)),
-        dtype=np.float32,
-    )
-    for x, y in np.asarray(xy, dtype=np.float32).reshape((-1, 2)):
-        row, column = int(round(float(y) * scale)), int(round(float(x) * scale))
-        if 0 <= row < image.shape[0] and 0 <= column < image.shape[1]:
-            image[row, column] = 1.0
-    return cv2.GaussianBlur(image, (0, 0), sigma)
-
-
-def coarse_align(
+def register_to_reference(
     aligned: np.ndarray,
-    template_xy: list[list[float]] | np.ndarray,
-    scale: float = 0.25,
-) -> np.ndarray:
-    targets = np.asarray(template_xy, dtype=np.float32).reshape((-1, 2))
-    source = _circles(_bubble_binary(_normalize(aligned)))[:, :2]
-    if len(source) < 12 or len(targets) < 12:
-        return aligned
-
-    shift, response = cv2.phaseCorrelate(
-        _density(targets, scale=scale),
-        _density(source, scale=scale),
-    )
-    dx, dy = shift
+    reference: np.ndarray,
+) -> np.ndarray | None:
+    expected_shape = (CANVAS_H, CANVAS_W)
     if (
-        response < 0.1
-        or not math.isfinite(dx)
-        or not math.isfinite(dy)
-        or abs(dx / scale) > CANVAS_W * 0.2
-        or abs(dy / scale) > CANVAS_H * 0.2
+        aligned.ndim != 2
+        or reference.ndim != 2
+        or aligned.shape != expected_shape
+        or reference.shape != expected_shape
     ):
-        return aligned
+        return None
 
-    translation = np.float32([[1, 0, -dx / scale], [0, 1, -dy / scale]])
-    return cv2.warpAffine(
+    sift = cv2.SIFT_create(5000)
+    reference_keypoints, reference_descriptors = sift.detectAndCompute(
+        _normalize(reference), None
+    )
+    image_keypoints, image_descriptors = sift.detectAndCompute(
+        _normalize(aligned), None
+    )
+    if (
+        reference_descriptors is None
+        or image_descriptors is None
+        or len(reference_keypoints) < 50
+        or len(image_keypoints) < 50
+    ):
+        return None
+
+    pairs = cv2.BFMatcher().knnMatch(image_descriptors, reference_descriptors, k=2)
+    good = []
+    for pair in pairs:
+        if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance:
+            good.append(pair[0])
+    if len(good) < 40:
+        return None
+
+    source = np.float32([image_keypoints[match.queryIdx].pt for match in good])
+    target = np.float32([reference_keypoints[match.trainIdx].pt for match in good])
+    homography, inliers = cv2.findHomography(source, target, cv2.RANSAC, 3.0)
+    if homography is None or inliers is None or not np.isfinite(homography).all():
+        return None
+    inlier_count = int(np.count_nonzero(inliers))
+    if inlier_count < 40 or inlier_count < 0.3 * len(good):
+        return None
+
+    return cv2.warpPerspective(
         aligned,
-        translation,
+        homography,
         (CANVAS_W, CANVAS_H),
         borderValue=255,
     )
-
-
-def _match_points(
-    source: np.ndarray,
-    targets: np.ndarray,
-    max_distance: float,
-) -> list[tuple[int, int]]:
-    distances = np.linalg.norm(targets[:, None] - source[None, :], axis=2)
-    pairs = [
-        (float(distances[target_index, source_index]), target_index, source_index)
-        for target_index, source_index in zip(*np.where(distances <= max_distance))
-    ]
-    pairs.sort()
-    matched_targets, matched_sources = set(), set()
-    matches = []
-    for _, target_index, source_index in pairs:
-        if target_index in matched_targets or source_index in matched_sources:
-            continue
-        matched_targets.add(target_index)
-        matched_sources.add(source_index)
-        matches.append((source_index, target_index))
-    return matches
-
-
-def alignment_fit(
-    aligned: np.ndarray,
-    template_xy: list[list[float]] | np.ndarray,
-    diameter: float,
-) -> float:
-    targets = np.asarray(template_xy, dtype=np.float32).reshape((-1, 2))
-    if diameter <= 0 or not len(targets):
-        return 0.0
-    source = _circles(_bubble_binary(_normalize(aligned)))[:, :2]
-    if not len(source):
-        return 0.0
-    matches = _match_points(source, targets, 0.3 * diameter)
-    return len(matches) / len(targets)
 
 
 def digit_columns(
@@ -705,75 +650,6 @@ def digit_columns(
     ]
 
 
-def refine_alignment(
-    aligned: np.ndarray,
-    template_xy: list[list[float]] | np.ndarray,
-    diameter: float,
-    radii: tuple[float, ...] = (0.8, 0.55, 0.35),
-) -> np.ndarray:
-    targets = np.asarray(template_xy, dtype=np.float32).reshape((-1, 2))
-    if diameter <= 0 or len(targets) < 12:
-        return aligned
-
-    source = _circles(_bubble_binary(_normalize(aligned)))[:, :2]
-    if len(source) < 12:
-        return aligned
-
-    transform = np.eye(3, dtype=np.float64)
-    updated = False
-    canvas_corners = np.float32(
-        [[[0, 0], [CANVAS_W - 1, 0], [CANVAS_W - 1, CANVAS_H - 1], [0, CANVAS_H - 1]]]
-    )
-    for radius in radii:
-        matches = _match_points(source, targets, radius * diameter)
-        if len(matches) < 12:
-            break
-
-        source_indices, target_indices = np.asarray(matches).T
-        source_matches = source[source_indices]
-        target_matches = targets[target_indices]
-        homography, inliers = cv2.findHomography(
-            source_matches,
-            target_matches,
-            cv2.RANSAC,
-            0.3 * diameter,
-        )
-        if (
-            homography is None
-            or inliers is None
-            or int(inliers.sum()) < 12
-            or int(inliers.sum()) < 0.5 * len(matches)
-        ):
-            break
-
-        inlier_targets = target_matches[inliers.ravel() != 0]
-        if (
-            np.ptp(inlier_targets[:, 0]) < 3 * diameter
-            or np.ptp(inlier_targets[:, 1]) < 3 * diameter
-        ):
-            break
-
-        mapped_corners = cv2.perspectiveTransform(canvas_corners, homography)
-        if not np.isfinite(mapped_corners).all():
-            break
-        area_ratio = cv2.contourArea(mapped_corners[0]) / (CANVAS_W * CANVAS_H)
-        if not 0.5 <= area_ratio <= 2.0:
-            break
-
-        transform = homography @ transform
-        source = cv2.perspectiveTransform(source[None], homography)[0]
-        updated = True
-
-    if not updated:
-        return aligned
-    return cv2.warpPerspective(
-        aligned,
-        transform,
-        (CANVAS_W, CANVAS_H),
-        borderValue=255,
-    )
-
-
 def _ink(norm: np.ndarray, y0: int, y1: int) -> float:
     band = norm[max(0, y0) : max(1, y1)]
     return float((band < 128).mean()) if band.size else 0.0
@@ -848,15 +724,6 @@ def template_from_circles(
         "ink_bottom": round(_ink(norm, int(bottom), CANVAS_H), 4),
         "questions": rows,
     }
-
-
-def orient(aligned: np.ndarray, template: dict[str, Any]) -> np.ndarray:
-    norm = _normalize(aligned)
-    top = _ink(norm, 0, template["grid_top"])
-    bottom = _ink(norm, template["grid_bottom"], CANVAS_H)
-    same = abs(top - template["ink_top"]) + abs(bottom - template["ink_bottom"])
-    flipped = abs(bottom - template["ink_top"]) + abs(top - template["ink_bottom"])
-    return cv2.rotate(aligned, cv2.ROTATE_180) if flipped < same else aligned
 
 
 def prepare_template_sheet(aligned: np.ndarray) -> np.ndarray:

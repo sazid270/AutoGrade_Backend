@@ -1,5 +1,8 @@
+import base64
+import binascii
 from typing import Any
 
+import cv2
 import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -280,6 +283,10 @@ def extract_template(image) -> dict[str, Any]:
             "digits": len(field["digits"]),
         }
 
+    encoded, reference_png = cv2.imencode(".png", aligned)
+    if not encoded:
+        raise TemplateExtractionError("The reference sheet could not be stored.")
+
     return {
         "canvas": [omr.CANVAS_W, omr.CANVAS_H],
         "grids": grids,
@@ -288,6 +295,7 @@ def extract_template(image) -> dict[str, Any]:
         "options_per_question": options_per_question,
         "option_labels_by_row": option_labels_by_row,
         "fields": fields,
+        "reference_png": base64.b64encode(reference_png.tobytes()).decode("ascii"),
     }
 
 
@@ -324,37 +332,44 @@ def read_with_template(
     question_numbers: list[int],
     multi_allowed: dict[int, bool],
 ):
-    aligned = omr.align_page(load_image(sheet.image))
+    sheet_image = load_image(sheet.image)
+    aligned = omr.align_page(sheet_image)
     if aligned is None:
-        raise TemplateMismatch("A clear page boundary was not found.")
-    answers_template = structure["answers"]
-    aligned = omr.orient(aligned, answers_template)
-    template_xy = [
-        bubble[:2]
-        for question in answers_template["questions"]
-        for bubble in question["bubbles"]
-    ]
-    template_xy.extend(
-        bubble[:2]
-        for field in structure["fields"].values()
-        for column in field["digits"]
-        for bubble in column
-    )
-    aligned = omr.coarse_align(aligned, template_xy)
-    aligned = omr.refine_alignment(
-        aligned,
-        template_xy,
-        float(answers_template["diameter"]),
-    )
-    alignment_fit = omr.alignment_fit(
-        aligned,
-        template_xy,
-        float(answers_template["diameter"]),
-    )
-    if alignment_fit < 0.85:
-        raise TemplateMismatch(
-            f"Bubble-grid alignment was below threshold ({alignment_fit:.0%})."
+        aligned = cv2.resize(
+            omr._gray(sheet_image),
+            (omr.CANVAS_W, omr.CANVAS_H),
+            interpolation=cv2.INTER_AREA,
         )
+
+    reference_png = structure.get("reference_png")
+    if not isinstance(reference_png, str) or not reference_png:
+        raise TemplateMismatch(
+            "This template has no saved alignment reference; recreate it."
+        )
+    try:
+        reference_bytes = base64.b64decode(reference_png, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise TemplateMismatch(
+            "The template alignment reference is invalid; recreate it."
+        ) from exc
+    try:
+        reference = cv2.imdecode(
+            np.frombuffer(reference_bytes, dtype=np.uint8),
+            cv2.IMREAD_GRAYSCALE,
+        )
+    except cv2.error as exc:
+        raise TemplateMismatch(
+            "The template alignment reference is invalid; recreate it."
+        ) from exc
+    if reference is None or reference.shape != (omr.CANVAS_H, omr.CANVAS_W):
+        raise TemplateMismatch(
+            "The template alignment reference is invalid; recreate it."
+        )
+    aligned = omr.register_to_reference(aligned, reference)
+    if aligned is None:
+        raise TemplateMismatch("The sheet could not be matched to the template.")
+
+    answers_template = structure["answers"]
     values, fit = omr.read_marks(aligned, answers_template)
     if fit < omr.MIN_FIT:
         raise TemplateMismatch(f"Answer-grid fit was below threshold ({fit:.0%}).")
