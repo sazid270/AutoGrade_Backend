@@ -79,9 +79,7 @@ def _update_result_from_sheet(result: Result, sheet: AnswerSheet) -> None:
     result.sheet = sheet
     result.mcq_marks = sheet.scanned_mcq_marks
     result.cq_marks = None
-    result.save(
-        update_fields=("sheet", "mcq_marks", "cq_marks", "updated_at")
-    )
+    result.save(update_fields=("sheet", "mcq_marks", "cq_marks", "updated_at"))
 
 
 def recompute_sheet(sheet_id: int) -> AnswerSheet:
@@ -268,24 +266,37 @@ def process_sheet(sheet_id: int) -> AnswerSheet:
                         None,
                     )
 
-            if student:
-                mismatched = (
-                    normalize_student_key(student.institution)
-                    != normalize_student_key(exam.institution)
-                    or normalize_class_name(student.class_name) != class_key
-                    or normalize_section(student.section) != section
-                    or normalize_student_key(student.academic_year)
-                    != normalize_student_key(exam.exam_year)
-                    or normalize_roll_no(student.roll_no) != roll_no
-                    or (
-                        registration_no
-                        and student.registration_no
-                        and normalize_student_key(student.registration_no)
-                        != registration_no
-                    )
+        elif (
+            registration_no and "registration" not in unclear and "roll" not in unclear
+        ):
+            student = (
+                Student.objects.select_for_update()
+                .filter(
+                    created_by=exam.created_by,
+                    institution=normalize_student_key(exam.institution),
+                    registration_no__iexact=registration_no,
                 )
-                if mismatched:
-                    reasons.append({"field": "student_context"})
+                .first()
+            )
+
+        if student:
+            mismatched = (
+                normalize_student_key(student.institution)
+                != normalize_student_key(exam.institution)
+                or normalize_class_name(student.class_name) != class_key
+                or normalize_section(student.section) != section
+                or normalize_student_key(student.academic_year)
+                != normalize_student_key(exam.exam_year)
+                or (roll_no and normalize_roll_no(student.roll_no) != roll_no)
+                or (
+                    registration_no
+                    and student.registration_no
+                    and normalize_student_key(student.registration_no)
+                    != registration_no
+                )
+            )
+            if mismatched:
+                reasons.append({"field": "student_context"})
 
         duplicate = bool(
             student
@@ -368,7 +379,7 @@ def process_sheet(sheet_id: int) -> AnswerSheet:
 @transaction.atomic
 def resolve_sheet(sheet_id: int, user) -> AnswerSheet:
     sheet = (
-        AnswerSheet.objects.select_for_update()
+        AnswerSheet.objects.select_for_update(of=("self",))
         .select_related("batch__exam", "student")
         .get(pk=sheet_id)
     )

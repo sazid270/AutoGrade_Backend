@@ -135,9 +135,15 @@ def extract_template(image) -> dict[str, Any]:
     if aligned is None:
         raise TemplateExtractionError("A clear page boundary was not found.")
     aligned = omr.prepare_template_sheet(aligned)
-    components = omr.bubble_components(aligned)
+    circles = omr.detect_bubbles(aligned)
+    components = omr.bubble_components(aligned, circles)
     if not components:
-        raise TemplateExtractionError("No bubble grids were detected.")
+        size = f"{float(np.median(circles[:, 2])):.0f}px" if len(circles) else "none"
+        raise TemplateExtractionError(
+            f"No bubble grids were detected ({len(circles)} circles found, "
+            f"typical size {size}). Retake the photo flat, with the whole page "
+            "in frame and good light."
+        )
     classification = _label_components(aligned, components)
     labels = classification["grids"]
     by_id = {}
@@ -308,15 +314,13 @@ def _read_groups(
 
 
 def _read_digits(aligned: np.ndarray, field: dict[str, Any]) -> tuple[str | None, bool]:
-    values, fit = _read_groups(
+    values, _ = _read_groups(
         aligned,
         field["digits"],
         float(field["diameter"]),
     )
-    if fit < omr.MIN_FIT:
-        raise TemplateMismatch(f"Digit-grid fit was below threshold ({fit:.0%}).")
     selected, unclear = omr.decode_marks(values)
-    if not field.get("required", True) and not any(selected) and not any(unclear):
+    if not any(selected) and not any(unclear):
         return "", False
     result = []
     for choices, bad in zip(selected, unclear):
@@ -332,15 +336,7 @@ def read_with_template(
     question_numbers: list[int],
     multi_allowed: dict[int, bool],
 ):
-    sheet_image = load_image(sheet.image)
-    aligned = omr.align_page(sheet_image)
-    if aligned is None:
-        aligned = cv2.resize(
-            omr._gray(sheet_image),
-            (omr.CANVAS_W, omr.CANVAS_H),
-            interpolation=cv2.INTER_AREA,
-        )
-
+    gray = omr._gray(load_image(sheet.image))
     reference_png = structure.get("reference_png")
     if not isinstance(reference_png, str) or not reference_png:
         raise TemplateMismatch(
@@ -365,14 +361,20 @@ def read_with_template(
         raise TemplateMismatch(
             "The template alignment reference is invalid; recreate it."
         )
-    aligned = omr.register_to_reference(aligned, reference)
-    if aligned is None:
+    registered = omr.register_to_reference(gray, reference)
+    if registered is None:
         raise TemplateMismatch("The sheet could not be matched to the template.")
+    aligned, valid, *_ = registered
 
     answers_template = structure["answers"]
-    values, fit = omr.read_marks(aligned, answers_template)
-    if fit < omr.MIN_FIT:
-        raise TemplateMismatch(f"Answer-grid fit was below threshold ({fit:.0%}).")
+    groups = [question["bubbles"] for question in answers_template["questions"]]
+    groups += [
+        column for field in structure["fields"].values() for column in field["digits"]
+    ]
+    if not omr.points_covered(valid, groups):
+        raise TemplateMismatch("Part of the sheet is outside the photo.")
+
+    values, _ = omr.read_marks(aligned, answers_template)
     marks = omr.answers_by_number(values, answers_template, structure["numbering"])
     order = omr.question_order(answers_template, structure["numbering"])
     try:

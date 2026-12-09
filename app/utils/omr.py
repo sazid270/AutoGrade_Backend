@@ -6,7 +6,6 @@ import numpy as np
 
 CANVAS_W, CANVAS_H = 1240, 1754  # A4 at ~150 dpi; every page is warped to this
 MARGIN = 40
-MIN_FIT = 0.9  # share of bubbles whose outline must be found on a sheet
 
 
 def _normalize(gray: np.ndarray) -> np.ndarray:
@@ -186,6 +185,28 @@ def _hough(norm: np.ndarray, diameter: float, param2: float) -> np.ndarray:
     return detected[np.count_nonzero(neighbor, axis=1) >= 2]
 
 
+def _extend(
+    strong: list[float],
+    sparse: list[float],
+    pitch: float,
+    tolerance: float = 0.3,
+) -> list[float]:
+    positions = sorted(strong)
+    changed = True
+    while changed:
+        changed = False
+        for coordinate in sorted(sparse):
+            if coordinate in positions:
+                continue
+            if abs(coordinate - (positions[0] - pitch)) <= tolerance * pitch:
+                positions.insert(0, coordinate)
+                changed = True
+            elif abs(coordinate - (positions[-1] + pitch)) <= tolerance * pitch:
+                positions.append(coordinate)
+                changed = True
+    return sorted(positions)
+
+
 def lattice(
     circles: np.ndarray,
     min_frac: float = 0.4,
@@ -199,33 +220,64 @@ def lattice(
 
     column_groups = _groups(circles[:, 0], 0.5 * diameter)
     largest_column = max(map(len, column_groups))
-    column_groups = [
+    strong_columns = [
         group for group in column_groups if len(group) >= min_frac * largest_column
     ]
-    if not column_groups:
+    if not strong_columns:
         return [], 0
 
-    column_x = sorted(float(np.median(circles[group, 0])) for group in column_groups)
-    selected = circles[np.concatenate(column_groups)]
-    minimum_row_size = max(2, min_frac * len(column_x))
-    row_groups = [
+    sparse_columns = [
         group
-        for group in _groups(selected[:, 1], 0.5 * diameter)
+        for group in column_groups
+        if max(3, 0.25 * largest_column) <= len(group) < min_frac * largest_column
+    ]
+    strong_x = [
+        float(np.median(circles[group, 0])) for group in strong_columns
+    ]
+    if len(strong_x) >= 2:
+        column_pitch = float(np.median(np.diff(sorted(strong_x))))
+        column_x = _extend(
+            strong_x,
+            [float(np.median(circles[group, 0])) for group in sparse_columns],
+            column_pitch,
+        )
+    else:
+        column_x = sorted(strong_x)
+
+    selected_groups = [
+        group
+        for group in column_groups
+        if any(
+            abs(float(np.median(circles[group, 0])) - x) < 0.5 * diameter
+            for x in column_x
+        )
+    ]
+    selected = circles[np.concatenate(selected_groups)]
+    minimum_row_size = max(2, min_frac * len(column_x))
+    all_row_groups = _groups(selected[:, 1], 0.5 * diameter)
+    strong_rows = [
+        float(np.median(selected[group, 1]))
+        for group in all_row_groups
         if len(group) >= minimum_row_size
     ]
-    row_y = sorted(float(np.median(selected[group, 1])) for group in row_groups)
+    sparse_rows = [
+        float(np.median(selected[group, 1]))
+        for group in all_row_groups
+        if 2 <= len(group) < minimum_row_size
+    ]
+    row_y = sorted(strong_rows)
     if not row_y:
         return [], 0
 
     differences = np.diff(row_y)
-    if len(differences):
-        minimum_difference = float(differences.min())
-        regular = differences[differences <= 1.5 * minimum_difference]
-        pitch = float(np.median(regular if len(regular) else differences))
-    else:
-        pitch = diameter
+    pitch = (
+        float(np.median(differences[differences <= 1.5 * differences.min()]))
+        if len(differences)
+        else diameter
+    )
     if not math.isfinite(pitch) or pitch <= 0:
         return [], 0
+    row_y = _extend(row_y, sparse_rows, pitch)
 
     row_positions = [row_y[0]]
     for position in row_y[1:]:
@@ -236,40 +288,52 @@ def lattice(
             for step in range(1, steps + 1)
         )
 
-    grid, missing = [], 0
-    for y in row_positions:
-        row = []
-        for x in column_x:
+    cells, observations = [], []
+    for row_index, y in enumerate(row_positions):
+        for column_index, x in enumerate(column_x):
             distances = np.hypot(selected[:, 0] - x, selected[:, 1] - y)
             nearest = int(np.argmin(distances))
             if distances[nearest] <= 0.6 * diameter:
-                row.append(
-                    [
-                        float(selected[nearest, 0]),
-                        float(selected[nearest, 1]),
-                        diameter,
-                    ]
-                )
-            else:
-                row.append([x, y, diameter])
-                missing += 1
-        grid.append(row)
+                cells.append((column_index, row_index))
+                observations.append(selected[nearest, :2])
+    missing = len(row_positions) * len(column_x) - len(cells)
+
+    if len(cells) >= 6:
+        design = np.asarray(
+            [[1.0, column_index, row_index] for column_index, row_index in cells]
+        )
+        observed = np.asarray(observations)
+        keep = np.ones(len(design), dtype=bool)
+        for _ in range(3):
+            coefficients, *_ = np.linalg.lstsq(design[keep], observed[keep], rcond=None)
+            residuals = np.linalg.norm(design @ coefficients - observed, axis=1)
+            updated = residuals <= max(
+                0.25 * diameter,
+                2.5 * float(np.median(residuals[keep])),
+            )
+            if updated.sum() < 6 or np.array_equal(updated, keep):
+                break
+            keep = updated
+        grid = [
+            [
+                [
+                    float(value)
+                    for value in (
+                        np.asarray([1.0, column_index, row_index]) @ coefficients
+                    )
+                ]
+                + [diameter]
+                for column_index in range(len(column_x))
+            ]
+            for row_index in range(len(row_positions))
+        ]
+    else:
+        grid = [[[x, y, diameter] for x in column_x] for y in row_positions]
     return grid, missing
 
 
 def trim_rows(grid: list[list[list[float]]], expected: int) -> list[list[list[float]]]:
-    grid = list(grid)
-    while len(grid) > expected and len(grid) > 1:
-        row_centers = [float(np.mean([bubble[1] for bubble in row])) for row in grid]
-        gaps = np.diff(row_centers)
-        pitch = float(np.median(gaps))
-        if not math.isfinite(pitch) or pitch <= 0:
-            break
-        if abs(gaps[0] - pitch) >= abs(gaps[-1] - pitch):
-            grid.pop(0)
-        else:
-            grid.pop()
-    return grid
+    return list(grid)[-expected:] if len(grid) > expected else list(grid)
 
 
 def _circles(bw: np.ndarray) -> np.ndarray:
@@ -383,33 +447,60 @@ def bubble_components(
     ]
 
 
+def _grid_score(
+    aligned: np.ndarray,
+    circles: np.ndarray,
+    tolerance: float,
+) -> int:
+    score = 0
+    for component in bubble_components(aligned, circles):
+        grid, missing = lattice(component)
+        if (
+            len(grid) >= 4
+            and len(grid[0]) >= 3
+            and missing <= tolerance * len(grid) * len(grid[0])
+        ):
+            score += len(grid) * len(grid[0])
+    return score
+
+
 def detect_bubbles(aligned: np.ndarray) -> np.ndarray:
     norm = _normalize(aligned)
     contour_circles = _circles(_bubble_binary(norm))
-    diameter = (
-        float(np.median(contour_circles[:, 2]))
+    sizes = (
+        [float(np.median(contour_circles[:, 2]))]
         if len(contour_circles) > 20
-        else 0.02 * aligned.shape[1]
+        else []
     )
-    best_circles = contour_circles
-    best_score = 0
-    for threshold in (22, 18, 14, 12):
-        circles = _hough(norm, diameter, threshold)
-        if len(circles) < 20:
-            continue
-        score = 0
-        for component in bubble_components(aligned, circles):
-            grid, missing = lattice(component)
-            if (
-                len(grid) >= 4
-                and len(grid[0]) >= 3
-                and missing <= 0.05 * len(grid) * len(grid[0])
-            ):
-                score += len(grid) * len(grid[0])
-        if score > best_score:
-            best_circles = circles
-            best_score = score
-    return best_circles
+    for diameter in (16, 20, 25, 31, 39, 48):
+        if all(abs(diameter - existing) / existing > 0.12 for existing in sizes):
+            sizes.append(float(diameter))
+
+    for tolerance in (0.05, 0.2):
+        best_circles = contour_circles
+        best_score = 0
+        best_diameter = None
+        for diameter in sizes:
+            for threshold in (20, 14):
+                circles = _hough(norm, diameter, threshold)
+                if len(circles) < 20:
+                    continue
+                score = _grid_score(aligned, circles, tolerance)
+                if score > best_score:
+                    best_circles = circles
+                    best_score = score
+                    best_diameter = diameter
+        if best_diameter is not None:
+            for threshold in (24, 18, 16, 12, 10):
+                circles = _hough(norm, best_diameter, threshold)
+                if len(circles) < 20:
+                    continue
+                score = _grid_score(aligned, circles, tolerance)
+                if score > best_score:
+                    best_circles = circles
+                    best_score = score
+            return best_circles
+    return contour_circles
 
 
 def annotate_components(
@@ -521,26 +612,35 @@ def template_for_components(
     }
 
 
+def _similarity(reference: np.ndarray, warped: np.ndarray) -> float:
+    def blurred_normalized(image: np.ndarray) -> np.ndarray:
+        return cv2.GaussianBlur(_normalize(image), (0, 0), 4).astype(np.float32)
+
+    reference_image = blurred_normalized(reference)
+    warped_image = blurred_normalized(warped)
+    reference_image -= reference_image.mean()
+    warped_image -= warped_image.mean()
+    denominator = np.linalg.norm(reference_image) * np.linalg.norm(warped_image)
+    return float((reference_image * warped_image).sum() / (denominator + 1e-9))
+
+
 def register_to_reference(
-    aligned: np.ndarray,
+    gray: np.ndarray,
     reference: np.ndarray,
-) -> np.ndarray | None:
+    min_inliers: int = 30,
+    min_similarity: float = 0.3,
+) -> tuple[np.ndarray, np.ndarray, int, float] | None:
     expected_shape = (CANVAS_H, CANVAS_W)
-    if (
-        aligned.ndim != 2
-        or reference.ndim != 2
-        or aligned.shape != expected_shape
-        or reference.shape != expected_shape
-    ):
+    if gray.ndim != 2 or reference.ndim != 2 or reference.shape != expected_shape:
         return None
 
-    sift = cv2.SIFT_create(5000)
+    scale = min(1.0, 1300 / max(gray.shape))
+    small = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    sift = cv2.SIFT_create(3000)
     reference_keypoints, reference_descriptors = sift.detectAndCompute(
         _normalize(reference), None
     )
-    image_keypoints, image_descriptors = sift.detectAndCompute(
-        _normalize(aligned), None
-    )
+    image_keypoints, image_descriptors = sift.detectAndCompute(_normalize(small), None)
     if (
         reference_descriptors is None
         or image_descriptors is None
@@ -550,11 +650,12 @@ def register_to_reference(
         return None
 
     pairs = cv2.BFMatcher().knnMatch(image_descriptors, reference_descriptors, k=2)
-    good = []
-    for pair in pairs:
-        if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance:
-            good.append(pair[0])
-    if len(good) < 40:
+    good = [
+        pair[0]
+        for pair in pairs
+        if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance
+    ]
+    if len(good) < min_inliers:
         return None
 
     source = np.float32([image_keypoints[match.queryIdx].pt for match in good])
@@ -562,16 +663,45 @@ def register_to_reference(
     homography, inliers = cv2.findHomography(source, target, cv2.RANSAC, 3.0)
     if homography is None or inliers is None or not np.isfinite(homography).all():
         return None
-    inlier_count = int(np.count_nonzero(inliers))
-    if inlier_count < 40 or inlier_count < 0.3 * len(good):
+    inlier_count = int(inliers.sum())
+    if inlier_count < min_inliers or inlier_count < 0.3 * len(good):
         return None
 
-    return cv2.warpPerspective(
-        aligned,
+    homography = homography @ np.diag([scale, scale, 1.0])
+    size = (CANVAS_W, CANVAS_H)
+    warped = cv2.warpPerspective(gray, homography, size, borderValue=255)
+    valid = cv2.warpPerspective(
+        np.full(gray.shape, 255, dtype=np.uint8),
         homography,
-        (CANVAS_W, CANVAS_H),
-        borderValue=255,
+        size,
+        flags=cv2.INTER_NEAREST,
+        borderValue=0,
     )
+    similarity = _similarity(reference, warped)
+    if similarity < min_similarity:
+        return None
+    return warped, valid, inlier_count, similarity
+
+
+def points_covered(
+    valid: np.ndarray,
+    groups: list[list[list[float]]],
+) -> bool:
+    height, width = valid.shape
+    for group in groups:
+        for x, y, diameter in group:
+            margin = int(0.7 * diameter)
+            x0, x1 = int(x) - margin, int(x) + margin
+            y0, y1 = int(y) - margin, int(y) + margin
+            if (
+                x0 < 0
+                or y0 < 0
+                or x1 >= width
+                or y1 >= height
+                or valid[y0:y1, x0:x1].min() == 0
+            ):
+                return False
+    return True
 
 
 def digit_columns(
@@ -787,13 +917,30 @@ def read_bubble_groups(
     return values, fitting / max(1, total)
 
 
-def decode_marks(values: list[list[float]], *, mark=0.2, faint=0.1, relative=0.6):
+def decode_marks(
+    values: list[list[float]],
+    *,
+    mark_gap: float = 0.35,
+    faint_gap: float = 0.10,
+    relative: float = 0.6,
+) -> tuple[list[list[int]], list[bool]]:
+    flat = [value for row in values for value in row]
+    baseline = float(np.median(flat)) if flat else 0.0
     selected, unclear = [], []
     for row in values:
-        top = max(row)
-        chosen = [i for i, v in enumerate(row) if v >= mark and v >= relative * top]
+        top = max(row) if row else 0.0
+        chosen = [
+            index
+            for index, value in enumerate(row)
+            if value >= baseline + mark_gap and value >= relative * top
+        ]
         selected.append(chosen)
-        unclear.append(any(v >= faint and i not in chosen for i, v in enumerate(row)))
+        unclear.append(
+            any(
+                value >= baseline + faint_gap and index not in chosen
+                for index, value in enumerate(row)
+            )
+        )
     return selected, unclear
 
 
