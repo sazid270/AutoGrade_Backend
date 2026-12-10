@@ -1,7 +1,15 @@
+from decimal import Decimal
+
 from django.db import transaction
 from rest_framework import serializers
 
-from app.models.exams import Answer, Exam, Question
+from app.models.exams import (
+    Answer,
+    Exam,
+    Question,
+    build_exam_title,
+    normalize_exam_title_part,
+)
 from app.services.answers import ensure_exam_question
 from app.utils.options import normalize_options
 from filesystem.models.models import ImageModel
@@ -66,6 +74,38 @@ class ExamSerializer(serializers.ModelSerializer):
             "exam_type",
             self.instance.exam_type if self.instance is not None else Exam.Type.MCQ,
         )
+        if "title" in attrs:
+            attrs["title"] = normalize_exam_title_part(attrs["title"])
+        if (
+            "question_count" not in self.initial_data
+            and exam_type == Exam.Type.MCQ
+            and (
+                self.instance is None
+                or {"marks", "mcq_mark", "exam_type"}.intersection(attrs)
+            )
+        ):
+            marks = attrs.get(
+                "marks", self.instance.marks if self.instance is not None else None
+            )
+            mcq_mark = attrs.get(
+                "mcq_mark",
+                self.instance.mcq_mark
+                if self.instance is not None
+                else Decimal("1"),
+            )
+            if marks is not None:
+                question_count, remainder = divmod(marks, mcq_mark)
+                if remainder:
+                    raise serializers.ValidationError(
+                        {
+                            "question_count": (
+                                "Provide question_count because marks must be "
+                                "divisible by mcq_mark for automatic calculation."
+                            )
+                        }
+                    )
+                attrs["question_count"] = int(question_count)
+
         if exam_type != Exam.Type.MCQ:
             if "negative_marks" in attrs:
                 raise serializers.ValidationError(
@@ -112,7 +152,7 @@ class ExamSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 {"title": "The title portion must be 255 characters or fewer."}
             )
-        generated_title = f"{subject}-{title_entry}-{exam_year}"
+        generated_title = build_exam_title(subject, title_entry, exam_year)
         if len(generated_title) > 401:
             raise serializers.ValidationError(
                 {"title": "The generated title must be 401 characters or fewer."}

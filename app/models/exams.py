@@ -9,6 +9,16 @@ from autograde.mixins.models import TimeStampMixin
 from filesystem.models.models import ImageModel
 
 
+def normalize_exam_title_part(value: str) -> str:
+    return "_".join(value.lower().split())
+
+
+def build_exam_title(subject: str, title_entry: str, exam_year: str) -> str:
+    return "-".join(
+        normalize_exam_title_part(part) for part in (subject, title_entry, exam_year)
+    )
+
+
 # Exam models
 class Exam(TimeStampMixin):
     class Type(models.TextChoices):
@@ -69,10 +79,11 @@ class Exam(TimeStampMixin):
         return self.title
 
     def save(self, *args, **kwargs):
-        self.title = f"{self.subject}-{self.title_entry}-{self.exam_year}"
+        self.title_entry = normalize_exam_title_part(self.title_entry)
+        self.title = build_exam_title(self.subject, self.title_entry, self.exam_year)
         update_fields = kwargs.get("update_fields")
         if update_fields is not None:
-            kwargs["update_fields"] = set(update_fields) | {"title"}
+            kwargs["update_fields"] = set(update_fields) | {"title", "title_entry"}
         super().save(*args, **kwargs)
 
 

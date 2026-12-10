@@ -12,11 +12,14 @@ without an AI call per sheet.
 4. Pass the template's `id` as `template` when creating a batch with
    `POST /api/app/answer-sheet-batch/`.
 
-The exam's `question_count` is explicit and is not inferred from `marks` or
-`mcq_mark`. Existing question images are merged into the retained question
-paper during migration. When older per-question settings differ, the migration
-uses the largest `options_count` and enables multiple answers if any old
-question allowed them.
+For MCQ exams, `question_count` is calculated from `marks / mcq_mark` when an
+exam is created or either value changes and the request omits `question_count`.
+The result must be a whole number; otherwise, provide `question_count`
+explicitly. An explicitly supplied count is preserved. CQ exam counts must be
+provided explicitly. Existing question images are merged into the retained
+question paper during migration. When older per-question settings differ, the
+migration uses the largest `options_count` and enables multiple answers if any
+old question allowed them.
 
 The sheet needs a clearly visible page boundary, an answer grid, and a
 roll-number digit grid with ten bubbles per digit. A registration grid is
