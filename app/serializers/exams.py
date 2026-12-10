@@ -86,50 +86,13 @@ class ExamSerializer(serializers.ModelSerializer):
         marks = attrs.get("marks")
         if marks is not None and marks <= 0:
             raise serializers.ValidationError({"marks": "Must be positive."})
-        year_was_updated = "exam_year" in attrs
-        date_was_updated = "exam_date" in attrs
-        if self.instance is not None and year_was_updated and not date_was_updated:
-            exam_year = attrs["exam_year"]
-            if not exam_year.strip():
-                raise serializers.ValidationError(
-                    {"exam_year": "This field is required."}
-                )
-            try:
-                year_number = int(exam_year)
-            except ValueError as exc:
-                raise serializers.ValidationError(
-                    {"exam_year": "Enter a valid calendar year."}
-                ) from exc
-            if not 1 <= year_number <= 9999 or str(year_number) != exam_year:
-                raise serializers.ValidationError(
-                    {"exam_year": "Enter a valid calendar year."}
-                )
-            try:
-                attrs["exam_date"] = self.instance.exam_date.replace(year=year_number)
-            except ValueError as exc:
-                raise serializers.ValidationError(
-                    {
-                        "exam_year": (
-                            "The exam date cannot be moved to this year. "
-                            "February 29 is only valid in leap years."
-                        )
-                    }
-                ) from exc
-        elif self.instance is not None and date_was_updated and not year_was_updated:
-            attrs["exam_year"] = str(attrs["exam_date"].year)
-
-        exam_year = attrs.get(
-            "exam_year", self.instance.exam_year if self.instance is not None else ""
-        )
-        exam_date = attrs.get(
-            "exam_date", self.instance.exam_date if self.instance is not None else None
-        )
-        if not exam_year.strip():
+        if self.instance is None and not attrs.get("exam_year", "").strip():
             raise serializers.ValidationError({"exam_year": "This field is required."})
-        if exam_date is not None and exam_year != str(exam_date.year):
-            raise serializers.ValidationError(
-                {"exam_year": "Must match the year in exam_date."}
-            )
+        if (
+            self.instance is not None
+            and not attrs.get("exam_year", self.instance.exam_year).strip()
+        ):
+            raise serializers.ValidationError({"exam_year": "This field is required."})
 
         owner = self.context["request"].user
         existing = Exam.objects.filter(created_by=owner)
@@ -141,6 +104,9 @@ class ExamSerializer(serializers.ModelSerializer):
         )
         subject = attrs.get(
             "subject", self.instance.subject if self.instance is not None else ""
+        )
+        exam_year = attrs.get(
+            "exam_year", self.instance.exam_year if self.instance is not None else ""
         )
         if len(title_entry) > 255:
             raise serializers.ValidationError(
