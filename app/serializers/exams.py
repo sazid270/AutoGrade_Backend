@@ -9,6 +9,13 @@ from filesystem.models.models import ImageModel
 
 # Exam serializers
 class ExamSerializer(serializers.ModelSerializer):
+    title = serializers.CharField(
+        max_length=401,
+        help_text=(
+            "Enter the title portion only (up to 255 characters); subject and year "
+            "are added automatically."
+        ),
+    )
     exam_type = serializers.ChoiceField(
         choices=Exam.Type.choices,
         default=Exam.Type.MCQ,
@@ -16,7 +23,27 @@ class ExamSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Exam
-        fields = "__all__"
+        fields = (
+            "id",
+            "title",
+            "subject",
+            "institution",
+            "subject_code",
+            "set_code",
+            "class_or_batch",
+            "section",
+            "exam_year",
+            "exam_date",
+            "exam_time",
+            "exam_type",
+            "marks",
+            "question_count",
+            "mcq_mark",
+            "negative_marks",
+            "created_by",
+            "created_at",
+            "updated_at",
+        )
         read_only_fields = ("created_by", "created_at", "updated_at")
 
     def to_representation(self, instance):
@@ -27,8 +54,10 @@ class ExamSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def create(self, validated_data):
+        title_entry = validated_data.pop("title")
         return Exam.objects.create(
             created_by=self.context["request"].user,
+            title_entry=title_entry,
             **validated_data,
         )
 
@@ -57,16 +86,76 @@ class ExamSerializer(serializers.ModelSerializer):
         marks = attrs.get("marks")
         if marks is not None and marks <= 0:
             raise serializers.ValidationError({"marks": "Must be positive."})
-        if self.instance is None and not attrs.get("exam_year", "").strip():
+        year_was_updated = "exam_year" in attrs
+        date_was_updated = "exam_date" in attrs
+        if self.instance is not None and year_was_updated and not date_was_updated:
+            exam_year = attrs["exam_year"]
+            if not exam_year.strip():
+                raise serializers.ValidationError(
+                    {"exam_year": "This field is required."}
+                )
+            try:
+                year_number = int(exam_year)
+            except ValueError as exc:
+                raise serializers.ValidationError(
+                    {"exam_year": "Enter a valid calendar year."}
+                ) from exc
+            if not 1 <= year_number <= 9999 or str(year_number) != exam_year:
+                raise serializers.ValidationError(
+                    {"exam_year": "Enter a valid calendar year."}
+                )
+            try:
+                attrs["exam_date"] = self.instance.exam_date.replace(year=year_number)
+            except ValueError as exc:
+                raise serializers.ValidationError(
+                    {
+                        "exam_year": (
+                            "The exam date cannot be moved to this year. "
+                            "February 29 is only valid in leap years."
+                        )
+                    }
+                ) from exc
+        elif self.instance is not None and date_was_updated and not year_was_updated:
+            attrs["exam_year"] = str(attrs["exam_date"].year)
+
+        exam_year = attrs.get(
+            "exam_year", self.instance.exam_year if self.instance is not None else ""
+        )
+        exam_date = attrs.get(
+            "exam_date", self.instance.exam_date if self.instance is not None else None
+        )
+        if not exam_year.strip():
             raise serializers.ValidationError({"exam_year": "This field is required."})
+        if exam_date is not None and exam_year != str(exam_date.year):
+            raise serializers.ValidationError(
+                {"exam_year": "Must match the year in exam_date."}
+            )
+
         owner = self.context["request"].user
         existing = Exam.objects.filter(created_by=owner)
         if self.instance is not None:
             existing = existing.exclude(pk=self.instance.pk)
-        title = attrs.get("title", getattr(self.instance, "title", None))
-        if title and existing.filter(title__iexact=title).exists():
+        title_entry = attrs.get(
+            "title",
+            self.instance.title_entry if self.instance is not None else "",
+        )
+        subject = attrs.get(
+            "subject", self.instance.subject if self.instance is not None else ""
+        )
+        if len(title_entry) > 255:
             raise serializers.ValidationError(
-                {"title": "You already have an exam with this title."}
+                {"title": "The title portion must be 255 characters or fewer."}
+            )
+        generated_title = f"{subject}-{title_entry}-{exam_year}"
+        if len(generated_title) > 401:
+            raise serializers.ValidationError(
+                {"title": "The generated title must be 401 characters or fewer."}
+            )
+        if existing.filter(title__iexact=generated_title).exists():
+            raise serializers.ValidationError(
+                {
+                    "title": "You already have an exam with this subject, title, and year. Change the subject, title, or year to make it unique."
+                }
             )
         return attrs
 
@@ -111,7 +200,11 @@ class ExamSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 "Question count cannot change after answers have been entered."
             )
-        return super().update(instance, validated_data)
+        instance.title_entry = validated_data.pop("title", instance.title_entry)
+        for attribute, value in validated_data.items():
+            setattr(instance, attribute, value)
+        instance.save()
+        return instance
 
 
 class AnswerEntrySerializer(serializers.Serializer):

@@ -3,6 +3,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+from django.db.models.functions import Lower
 
 from autograde.mixins.models import TimeStampMixin
 from filesystem.models.models import ImageModel
@@ -14,7 +15,8 @@ class Exam(TimeStampMixin):
         MCQ = "mcq", "MCQ"
         CQ = "cq", "CQ"
 
-    title = models.CharField(max_length=255)
+    title = models.CharField(max_length=401, editable=False)
+    title_entry = models.CharField(max_length=255, blank=True, editable=False)
     subject = models.CharField(max_length=128)
     institution = models.CharField(max_length=255, blank=True, default="")
     subject_code = models.CharField(max_length=32, blank=True)
@@ -53,7 +55,9 @@ class Exam(TimeStampMixin):
     class Meta:
         constraints = [
             models.UniqueConstraint(
-                fields=("created_by", "title"), name="unique_exam_title_per_teacher"
+                Lower("title"),
+                models.F("created_by"),
+                name="unique_exam_title_per_teacher",
             ),
             models.CheckConstraint(
                 check=models.Q(exam_type="mcq") | models.Q(negative_marks=0),
@@ -63,6 +67,13 @@ class Exam(TimeStampMixin):
 
     def __str__(self):
         return self.title
+
+    def save(self, *args, **kwargs):
+        self.title = f"{self.subject}-{self.title_entry}-{self.exam_year}"
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None:
+            kwargs["update_fields"] = set(update_fields) | {"title"}
+        super().save(*args, **kwargs)
 
 
 # Question models
