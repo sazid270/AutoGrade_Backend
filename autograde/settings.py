@@ -218,6 +218,12 @@ COARENA_BASE_URL = env("COARENA_BASE_URL", default="https://coarena.ai/api/v1")
 COARENA_MODEL = env("COARENA_MODEL", default="deepseek-v4-1-flash-1017")
 COARENA_MAX_TOKENS = env("COARENA_MAX_TOKENS", cast=int, default=16384)
 COARENA_REASONING_EFFORT = env("COARENA_REASONING_EFFORT", default="")
+COARENA_MAX_CONCURRENCY = env("COARENA_MAX_CONCURRENCY", cast=int, default=2)
+COARENA_RETRY_ATTEMPTS = env("COARENA_RETRY_ATTEMPTS", cast=int, default=6)
+COARENA_GATE_REDIS_URL = env(
+    "COARENA_GATE_REDIS_URL",
+    default=env("CELERY_BROKER_URL", default="redis://localhost:6379/0"),
+)
 
 REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"] = {
     "otp_request": "10/hour",

@@ -23,10 +23,10 @@ from app.services.ai_provider import (
     AIProviderError,
     ConfigurationError,
     SheetImageError,
+    single_flight,
 )
 from app.services.answer_extraction import extract_answers_from_image
 from app.services.answers import ensure_exam_question
-from app.utils.options import BENGALI_DIGITS, normalize_options
 
 
 # Exam views
@@ -153,25 +153,42 @@ class ExamView(viewsets.ModelViewSet):
                 {"detail": "Image answer extraction is available for MCQ exams only."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if exam.question_count < 1:
+            return Response(
+                {"detail": "Set a positive question_count before extracting answers."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         image = serializer.validated_data["image_id"]
-        try:
-            extracted = extract_answers_from_image(image)
-        except ConfigurationError as exc:
-            return Response(
-                {"detail": str(exc)},
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
-        except SheetImageError as exc:
-            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-        except AIProviderError as exc:
-            return Response({"detail": exc.detail}, status=exc.status_code)
+        with single_flight(f"answers-extract:{exam.pk}") as acquired:
+            if not acquired:
+                return Response(
+                    {
+                        "detail": (
+                            "An answer extraction for this exam is already running. "
+                            "Please wait for it to finish."
+                        )
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            try:
+                extraction = extract_answers_from_image(image)
+            except ConfigurationError as exc:
+                return Response(
+                    {"detail": str(exc)},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+            except SheetImageError as exc:
+                return Response(
+                    {"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST
+                )
+            except AIProviderError as exc:
+                return Response({"detail": exc.detail}, status=exc.status_code)
 
-        answers = []
+        answers_by_number = {}
         invalid_answers = []
-        seen_numbers = set()
-        for index, item in enumerate(extracted):
+        for index, item in enumerate(extraction["answers"]):
             if not isinstance(item, dict):
                 invalid_answers.append(
                     {"index": index, "reason": "Expected an object."}
@@ -179,19 +196,14 @@ class ExamView(viewsets.ModelViewSet):
                 continue
             number = item.get("question_number")
             options = item.get("correct_options")
-            if isinstance(number, str):
-                digits = number.strip().translate(BENGALI_DIGITS)
-                number = int(digits) if digits.isdigit() else number
             if not isinstance(number, int) or isinstance(number, bool) or number < 1:
                 invalid_answers.append(
                     {"index": index, "reason": "Invalid question_number."}
                 )
                 continue
-            if number in seen_numbers:
-                invalid_answers.append(
-                    {"question_number": number, "reason": "Duplicate answer."}
-                )
-                continue
+            candidates = item.get("review_candidates", [])
+            if not isinstance(candidates, list):
+                candidates = []
             if not isinstance(options, list) or not all(
                 isinstance(option, str) for option in options
             ):
@@ -199,19 +211,46 @@ class ExamView(viewsets.ModelViewSet):
                     {"question_number": number, "reason": "Invalid options list."}
                 )
                 continue
-            normalized_options, bad = normalize_options(options)
-            if bad or not normalized_options:
+            if number > exam.question_count:
                 invalid_answers.append(
                     {
                         "question_number": number,
-                        "reason": "Options must be labels A to J (or ক to ঞ).",
+                        "reason": "Question number exceeds exam question_count.",
+                        "review_candidates": candidates,
                     }
                 )
                 continue
-            seen_numbers.add(number)
-            answers.append(
-                {"question_number": number, "correct_options": normalized_options}
-            )
+            needs_review = bool(item.get("needs_review"))
+            if not options and not needs_review:
+                invalid_answers.append(
+                    {
+                        "question_number": number,
+                        "reason": "An unclear answer was not marked for review.",
+                    }
+                )
+                needs_review = True
+            answers_by_number[number] = {
+                "question_number": number,
+                "correct_options": options,
+                "needs_review": needs_review,
+                "review_candidates": candidates,
+            }
+
+        unmatched_entries = extraction.get("unmatched_entries", [])
+        if not isinstance(unmatched_entries, list):
+            unmatched_entries = []
+        force_review = bool(invalid_answers or unmatched_entries)
+        for number in range(1, exam.question_count + 1):
+            if number not in answers_by_number:
+                answers_by_number[number] = {
+                    "question_number": number,
+                    "correct_options": [],
+                    "needs_review": True,
+                    "review_candidates": [],
+                }
+        if force_review:
+            for answer_data in answers_by_number.values():
+                answer_data["needs_review"] = True
 
         saved_answers = []
         conflicts = []
@@ -220,19 +259,12 @@ class ExamView(viewsets.ModelViewSet):
             question = Question.objects.select_for_update().filter(exam=exam).first()
             accepted_answers = []
             for extracted_answer in sorted(
-                answers, key=lambda item: item["question_number"]
+                answers_by_number.values(), key=lambda item: item["question_number"]
             ):
                 number = extracted_answer["question_number"]
                 options = extracted_answer["correct_options"]
-                if number > exam.question_count:
-                    invalid_answers.append(
-                        {
-                            "question_number": number,
-                            "reason": "Question number exceeds exam question_count.",
-                        }
-                    )
-                    continue
-                if question is not None:
+                needs_review = extracted_answer["needs_review"]
+                if question is not None and options:
                     allowed = {
                         chr(ord("A") + index) for index in range(question.options_count)
                     }
@@ -242,25 +274,32 @@ class ExamView(viewsets.ModelViewSet):
                         invalid_answers.append(
                             {
                                 "question_number": number,
+                                "review_candidates": extracted_answer[
+                                    "review_candidates"
+                                ],
                                 "reason": (
                                     "Does not fit this question's options setting."
                                 ),
                             }
                         )
-                        continue
+                        extracted_answer["correct_options"] = []
+                        extracted_answer["needs_review"] = True
                 accepted_answers.append(extracted_answer)
 
-            if accepted_answers:
+            if any(item["correct_options"] for item in accepted_answers):
                 ensure_exam_question(
                     exam,
                     {
                         item["question_number"]: item["correct_options"]
                         for item in accepted_answers
+                        if item["correct_options"]
                     },
                 )
             for extracted_answer in accepted_answers:
                 number = extracted_answer["question_number"]
                 options = extracted_answer["correct_options"]
+                needs_review = extracted_answer["needs_review"]
+                candidates = extracted_answer["review_candidates"]
                 answer = (
                     Answer.objects.select_for_update()
                     .filter(exam=exam, question_number=number)
@@ -273,30 +312,47 @@ class ExamView(viewsets.ModelViewSet):
                         correct_options=options,
                         source=Answer.Source.SCANNED,
                         needs_review=True,
+                        review_candidates=candidates,
                         updated_by=request.user,
                     )
                 elif answer.needs_review:
                     answer.correct_options = options
                     answer.source = Answer.Source.SCANNED
                     answer.confidence = None
+                    answer.review_candidates = candidates
                     answer.updated_by = request.user
                     answer.save(
                         update_fields=(
                             "correct_options",
                             "source",
                             "confidence",
+                            "review_candidates",
                             "updated_by",
                             "updated_at",
                         )
                     )
-                elif sorted(answer.correct_options) != options:
-                    conflicts.append(
-                        {
-                            "question_number": number,
-                            "existing_options": sorted(answer.correct_options),
-                            "extracted_options": options,
-                        }
-                    )
+                else:
+                    if not needs_review and sorted(answer.correct_options) != options:
+                        conflicts.append(
+                            {
+                                "question_number": number,
+                                "existing_options": sorted(answer.correct_options),
+                                "extracted_options": options,
+                            }
+                        )
+                    if force_review:
+                        answer.needs_review = True
+                        if candidates:
+                            answer.review_candidates = candidates
+                        answer.updated_by = request.user
+                        answer.save(
+                            update_fields=(
+                                "needs_review",
+                                "review_candidates",
+                                "updated_by",
+                                "updated_at",
+                            )
+                        )
                 saved_answers.append(answer)
 
         return Response(
@@ -305,10 +361,12 @@ class ExamView(viewsets.ModelViewSet):
                 "source": "image",
                 "requires_review": bool(invalid_answers)
                 or bool(conflicts)
+                or bool(unmatched_entries)
                 or any(answer.needs_review for answer in saved_answers),
                 "answers": SavedAnswerSerializer(saved_answers, many=True).data,
                 "conflicts": conflicts,
                 "invalid_answers": invalid_answers,
+                "unmatched_entries": unmatched_entries,
             }
         )
 

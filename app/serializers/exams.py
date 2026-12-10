@@ -120,9 +120,9 @@ class AnswerEntrySerializer(serializers.Serializer):
         help_text="The question number printed in the answer key.",
     )
     correct_options = serializers.ListField(
-        child=serializers.CharField(min_length=1, max_length=1),
+        child=serializers.CharField(min_length=1, max_length=32),
         allow_empty=False,
-        help_text="Option letters ('A'-'J') or Bangla labels ('ক'-'ঞ'), e.g. ['B'].",
+        help_text="Option labels such as A, ka, ko, ক, or 2; saved as A-J.",
     )
 
 
@@ -321,7 +321,7 @@ class ExamAnswerSetSerializer(serializers.Serializer):
                 raise serializers.ValidationError(
                     {"answers": f"Question {question_number} exceeds question_count."}
                 )
-            options, bad = normalize_options(item["correct_options"])
+            options, bad = normalize_options(item["correct_options"], for_answer=True)
             if bad or not options:
                 raise serializers.ValidationError(
                     {
@@ -393,25 +393,30 @@ class ExamAnswerSetSerializer(serializers.Serializer):
                     "correct_options": options,
                     "source": Answer.Source.MANUAL,
                     "needs_review": False,
+                    "review_candidates": [],
                     "updated_by": user,
                 },
             )
             any_changed = any_changed or created
             if not created:
                 changed = (
-                    sorted(answer.correct_options) != options or answer.needs_review
+                    sorted(answer.correct_options) != options
+                    or answer.needs_review
+                    or bool(answer.review_candidates)
                 )
                 if changed:
                     any_changed = True
                     answer.correct_options = options
                     answer.source = Answer.Source.MANUAL_EDIT
                     answer.needs_review = False
+                    answer.review_candidates = []
                     answer.updated_by = user
                     answer.save(
                         update_fields=(
                             "correct_options",
                             "source",
                             "needs_review",
+                            "review_candidates",
                             "updated_by",
                             "updated_at",
                         )
@@ -445,6 +450,13 @@ class SavedAnswerSerializer(serializers.Serializer):
     correct_options = serializers.ListField(child=serializers.CharField())
     source = serializers.ChoiceField(choices=Answer.Source.choices, allow_null=True)
     needs_review = serializers.BooleanField()
+    review_candidates = serializers.ListField(child=serializers.DictField())
+
+
+class UnmatchedAnswerEntrySerializer(serializers.Serializer):
+    view = serializers.CharField()
+    question_number = serializers.CharField()
+    option = serializers.CharField()
 
 
 class AnswerConflictSerializer(serializers.Serializer):
@@ -463,5 +475,6 @@ class AnswerExtractionResponseSerializer(serializers.Serializer):
     source = serializers.ChoiceField(choices=("image",))
     requires_review = serializers.BooleanField()
     answers = SavedAnswerSerializer(many=True)
+    unmatched_entries = UnmatchedAnswerEntrySerializer(many=True)
     conflicts = AnswerConflictSerializer(many=True)
     invalid_answers = serializers.ListField(child=serializers.JSONField())

@@ -99,6 +99,7 @@ class Answer(models.Model):
     source = models.CharField(max_length=16, choices=Source.choices)
     confidence = models.FloatField(blank=True, null=True)
     needs_review = models.BooleanField(default=False)
+    review_candidates = models.JSONField(default=list, blank=True)
     updated_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,

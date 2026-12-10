@@ -1,16 +1,29 @@
 import base64
 import json
+import logging
+import random
 import re
+import threading
+import time
 import warnings
+from contextlib import contextmanager
 from io import BytesIO
 from pathlib import PurePosixPath
 from typing import Any
 
+import redis
 import requests
 from django.conf import settings
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from filesystem.models.models import ImageModel
+
+logger = logging.getLogger(__name__)
+
+_SLOT_TTL = 150
+_local_slots = threading.BoundedSemaphore(max(1, settings.COARENA_MAX_CONCURRENCY))
+_redis_client = None
+_redis_client_lock = threading.Lock()
 
 
 class AIProviderError(Exception):
@@ -88,7 +101,7 @@ def validate_sheet_image(image: ImageModel) -> None:
         raise SheetImageError("Answer-sheet image dimensions are too large.")
 
 
-def image_content(image: ImageModel, *, max_edge: int = 1600) -> dict[str, Any]:
+def image_content(image: ImageModel, *, max_edge: int = 2400) -> dict[str, Any]:
     try:
         with image.image.open("rb") as source:
             with Image.open(source) as opened:
@@ -197,8 +210,103 @@ def parse_json_object(output_text_value: str) -> dict[str, Any]:
     return payload
 
 
-def request_ai_provider(content: list[dict[str, Any]]) -> dict[str, Any]:
-    validate_ai_provider_config()
+class RateLimitedError(Exception):
+    def __init__(self, detail: str, retry_after: float | None = None):
+        self.detail = detail
+        self.retry_after = retry_after
+        super().__init__(detail)
+
+
+def _redis():
+    global _redis_client
+    if _redis_client is None:
+        with _redis_client_lock:
+            if _redis_client is None:
+                _redis_client = redis.Redis.from_url(
+                    settings.COARENA_GATE_REDIS_URL,
+                    socket_connect_timeout=2,
+                    socket_timeout=2,
+                )
+    return _redis_client
+
+
+def _busy_error() -> ProviderTransientError:
+    return ProviderTransientError(
+        "The AI service is busy right now. Please try again in a minute.",
+        status_code=429,
+    )
+
+
+def _acquire_shared_slot(wait_seconds: float):
+    """Take a provider slot shared by workers, or return None when Redis is down."""
+    limit = max(1, settings.COARENA_MAX_CONCURRENCY)
+    deadline = time.monotonic() + wait_seconds
+    try:
+        client = _redis()
+        while True:
+            for index in random.sample(range(limit), limit):
+                lock = client.lock(
+                    f"coarena:slot:{index}", timeout=_SLOT_TTL, blocking=False
+                )
+                if lock.acquire(blocking=False):
+                    return lock
+            if time.monotonic() >= deadline:
+                raise _busy_error()
+            time.sleep(random.uniform(0.2, 0.6))
+    except redis.RedisError:
+        logger.warning("AI gate: Redis unavailable, using a per-process limit instead.")
+        return None
+
+
+@contextmanager
+def _ai_slot(wait_seconds: float = 300):
+    """Hold one provider slot for the duration of a call, across all processes."""
+    lock = _acquire_shared_slot(wait_seconds)
+    if lock is None:
+        if not _local_slots.acquire(timeout=wait_seconds):
+            raise _busy_error()
+        try:
+            yield
+        finally:
+            _local_slots.release()
+        return
+    try:
+        yield
+    finally:
+        try:
+            lock.release()
+        except redis.RedisError:
+            pass
+
+
+@contextmanager
+def single_flight(key: str, ttl: int = 600):
+    """Yield False if another worker holds the operation lock for this key."""
+    lock, acquired = None, True
+    try:
+        lock = _redis().lock(f"coarena:flight:{key}", timeout=ttl, blocking=False)
+        acquired = lock.acquire(blocking=False)
+    except redis.RedisError:
+        lock, acquired = None, True
+    try:
+        yield acquired
+    finally:
+        if lock is not None and acquired:
+            try:
+                lock.release()
+            except redis.RedisError:
+                pass
+
+
+def _retry_after(response) -> float | None:
+    try:
+        value = float(response.headers.get("Retry-After", ""))
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return value if 0 < value <= 60 else None
+
+
+def _post_to_provider(content: list[dict[str, Any]]) -> dict[str, Any]:
     request_data: dict[str, Any] = {
         "model": settings.COARENA_MODEL,
         "messages": [{"role": "user", "content": content}],
@@ -236,9 +344,11 @@ def request_ai_provider(content: list[dict[str, Any]]) -> dict[str, Any]:
                 error = error_payload.get("error")
                 if isinstance(error, dict) and isinstance(error.get("message"), str):
                     detail = error["message"]
-        if status_code in {404, 429} or (
-            status_code is not None and status_code >= 500
-        ):
+                elif isinstance(error_payload.get("detail"), str):
+                    detail = error_payload["detail"]
+        if status_code == 429 or "in flight" in detail.lower():
+            raise RateLimitedError(detail, _retry_after(exc.response)) from exc
+        if status_code == 404 or (status_code is not None and status_code >= 500):
             raise ProviderTransientError(
                 detail,
                 status_code=502 if status_code == 404 else status_code or 502,
@@ -251,3 +361,19 @@ def request_ai_provider(content: list[dict[str, Any]]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise AIProviderError("Coarena returned an invalid response.")
     return payload
+
+
+def request_ai_provider(content: list[dict[str, Any]]) -> dict[str, Any]:
+    """Wait for a provider slot and retry when Coarena reports a busy response."""
+    validate_ai_provider_config()
+    attempts = max(1, settings.COARENA_RETRY_ATTEMPTS)
+    for attempt in range(attempts):
+        try:
+            with _ai_slot():
+                return _post_to_provider(content)
+        except RateLimitedError as exc:
+            if attempt == attempts - 1:
+                raise _busy_error() from exc
+            delay = exc.retry_after or min(30, 2**attempt)
+            time.sleep(delay + random.uniform(0, 1))
+    raise _busy_error()
