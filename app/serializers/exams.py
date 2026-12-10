@@ -232,7 +232,6 @@ class QuestionSerializer(serializers.ModelSerializer):
         many=True,
         required=False,
         allow_empty=True,
-        help_text="Image IDs returned by POST /api/file/image/.",
     )
     question_image_urls = serializers.SerializerMethodField()
     options_count = serializers.IntegerField(

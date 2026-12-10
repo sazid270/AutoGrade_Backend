@@ -24,7 +24,6 @@ class AnswerSheetBatchSerializer(serializers.ModelSerializer):
         child=serializers.IntegerField(min_value=1),
         write_only=True,
         allow_empty=False,
-        help_text="Image IDs returned by POST /api/file/image/, one per sheet.",
     )
 
     class Meta:

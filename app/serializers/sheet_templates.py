@@ -54,7 +54,6 @@ class SheetTemplateCreateSerializer(serializers.Serializer):
     image_id = serializers.PrimaryKeyRelatedField(
         source="reference_image",
         queryset=ImageModel.objects.all(),
-        help_text="Image ID returned by POST /api/file/image/.",
     )
 
     def validate_image_id(self, value):
