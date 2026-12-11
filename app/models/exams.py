@@ -3,20 +3,9 @@ from decimal import Decimal
 from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
-from django.db.models.functions import Lower
 
 from autograde.mixins.models import TimeStampMixin
 from filesystem.models.models import ImageModel
-
-
-def normalize_exam_title_part(value: str) -> str:
-    return "_".join(value.lower().split())
-
-
-def build_exam_title(subject: str, title_entry: str, exam_year: str) -> str:
-    return "-".join(
-        normalize_exam_title_part(part) for part in (subject, title_entry, exam_year)
-    )
 
 
 # Exam models
@@ -25,8 +14,7 @@ class Exam(TimeStampMixin):
         MCQ = "mcq", "MCQ"
         CQ = "cq", "CQ"
 
-    title = models.CharField(max_length=401, editable=False)
-    title_entry = models.CharField(max_length=255, blank=True, editable=False)
+    title = models.CharField(max_length=255)
     subject = models.CharField(max_length=128)
     institution = models.CharField(max_length=255, blank=True, default="")
     subject_code = models.CharField(max_length=32, blank=True)
@@ -64,11 +52,6 @@ class Exam(TimeStampMixin):
 
     class Meta:
         constraints = [
-            models.UniqueConstraint(
-                Lower("title"),
-                models.F("created_by"),
-                name="unique_exam_title_per_teacher",
-            ),
             models.CheckConstraint(
                 check=models.Q(exam_type="mcq") | models.Q(negative_marks=0),
                 name="negative_marks_only_for_mcq",
@@ -77,14 +60,6 @@ class Exam(TimeStampMixin):
 
     def __str__(self):
         return self.title
-
-    def save(self, *args, **kwargs):
-        self.title_entry = normalize_exam_title_part(self.title_entry)
-        self.title = build_exam_title(self.subject, self.title_entry, self.exam_year)
-        update_fields = kwargs.get("update_fields")
-        if update_fields is not None:
-            kwargs["update_fields"] = set(update_fields) | {"title", "title_entry"}
-        super().save(*args, **kwargs)
 
 
 # Question models

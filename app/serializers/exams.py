@@ -7,8 +7,6 @@ from app.models.exams import (
     Answer,
     Exam,
     Question,
-    build_exam_title,
-    normalize_exam_title_part,
 )
 from app.services.answers import ensure_exam_question
 from app.utils.options import normalize_options
@@ -17,13 +15,6 @@ from filesystem.models.models import ImageModel
 
 # Exam serializers
 class ExamSerializer(serializers.ModelSerializer):
-    title = serializers.CharField(
-        max_length=401,
-        help_text=(
-            "Enter the title portion only (up to 255 characters); subject and year "
-            "are added automatically."
-        ),
-    )
     exam_type = serializers.ChoiceField(
         choices=Exam.Type.choices,
         default=Exam.Type.MCQ,
@@ -62,10 +53,8 @@ class ExamSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def create(self, validated_data):
-        title_entry = validated_data.pop("title")
         return Exam.objects.create(
             created_by=self.context["request"].user,
-            title_entry=title_entry,
             **validated_data,
         )
 
@@ -74,8 +63,6 @@ class ExamSerializer(serializers.ModelSerializer):
             "exam_type",
             self.instance.exam_type if self.instance is not None else Exam.Type.MCQ,
         )
-        if "title" in attrs:
-            attrs["title"] = normalize_exam_title_part(attrs["title"])
         if (
             "question_count" not in self.initial_data
             and exam_type == Exam.Type.MCQ
@@ -134,35 +121,6 @@ class ExamSerializer(serializers.ModelSerializer):
         ):
             raise serializers.ValidationError({"exam_year": "This field is required."})
 
-        owner = self.context["request"].user
-        existing = Exam.objects.filter(created_by=owner)
-        if self.instance is not None:
-            existing = existing.exclude(pk=self.instance.pk)
-        title_entry = attrs.get(
-            "title",
-            self.instance.title_entry if self.instance is not None else "",
-        )
-        subject = attrs.get(
-            "subject", self.instance.subject if self.instance is not None else ""
-        )
-        exam_year = attrs.get(
-            "exam_year", self.instance.exam_year if self.instance is not None else ""
-        )
-        if len(title_entry) > 255:
-            raise serializers.ValidationError(
-                {"title": "The title portion must be 255 characters or fewer."}
-            )
-        generated_title = build_exam_title(subject, title_entry, exam_year)
-        if len(generated_title) > 401:
-            raise serializers.ValidationError(
-                {"title": "The generated title must be 401 characters or fewer."}
-            )
-        if existing.filter(title__iexact=generated_title).exists():
-            raise serializers.ValidationError(
-                {
-                    "title": "You already have an exam with this subject, title, and year. Change the subject, title, or year to make it unique."
-                }
-            )
         return attrs
 
     @transaction.atomic
@@ -206,7 +164,6 @@ class ExamSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 "Question count cannot change after answers have been entered."
             )
-        instance.title_entry = validated_data.pop("title", instance.title_entry)
         for attribute, value in validated_data.items():
             setattr(instance, attribute, value)
         instance.save()
